@@ -1,0 +1,4 @@
+/vendor/
+.composer/
+composer.lock
+.DS_Store

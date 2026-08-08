@@ -1,0 +1,21 @@
+<?php
+
+return [
+    /*
+    |--------------------------------------------------------------------------
+    | Bachs API Credentials & Host
+    |--------------------------------------------------------------------------
+    */
+    'public_key' => env('BACHS_PUBLIC_KEY', ''),
+    'secret_key' => env('BACHS_SECRET_KEY', ''),
+    'base_url' => env('BACHS_BASE_URL', 'https://api.bachs.io/v1'),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Default Settings
+    |--------------------------------------------------------------------------
+    */
+    'currency' => env('BACHS_CURRENCY', 'USD'),
+    'success_url' => env('BACHS_SUCCESS_URL', null),
+    'cancel_url' => env('BACHS_CANCEL_URL', null),
+];

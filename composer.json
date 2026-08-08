@@ -1,0 +1,28 @@
+{
+  "name": "kodedjackson/bachs-laravel",
+  "description": "Laravel client for the Bachs payment API",
+  "type": "library",
+  "license": "MIT",
+  "require": {
+    "php": "^8.2",
+    "illuminate/support": "^10.0|^11.0|^12.0|^13.0",
+    "guzzlehttp/guzzle": "^7.8"
+  },
+  "autoload": {
+    "psr-4": {
+      "kodedjackson\\Bachs\\": "src/"
+    }
+  },
+  "extra": {
+    "laravel": {
+      "providers": [
+        "kodedjackson\\Bachs\\BachsServiceProvider"
+      ],
+      "aliases": {
+        "Bachs": "kodedjackson\\Bachs\\Facades\\Bachs"
+      }
+    }
+  },
+  "minimum-stability": "dev",
+  "prefer-stable": true
+}
