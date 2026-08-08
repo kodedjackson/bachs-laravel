@@ -18,4 +18,5 @@ return [
     'currency' => env('BACHS_CURRENCY', 'USD'),
     'success_url' => env('BACHS_SUCCESS_URL', null),
     'cancel_url' => env('BACHS_CANCEL_URL', null),
+    'webhook_secret' => env('BACHS_WEBHOOK_SECRET', ''),
 ];

@@ -2,6 +2,7 @@
 
 namespace Kodedjackson\Bachs;
 
+use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
 
 class BachsServiceProvider extends ServiceProvider
@@ -27,5 +28,9 @@ class BachsServiceProvider extends ServiceProvider
                 __DIR__ . '/../config/bachs.php' => config_path('bachs.php'),
             ], 'bachs-config');
         }
+
+        // Register package routes
+        Route::post('bachs/webhook', [\Kodedjackson\Bachs\Http\Controllers\WebhookController::class, 'handle'])
+            ->name('bachs.webhook');
     }
 }
