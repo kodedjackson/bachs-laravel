@@ -8,18 +8,30 @@
     "illuminate/support": "^10.0|^11.0|^12.0|^13.0",
     "guzzlehttp/guzzle": "^7.8"
   },
+  "require-dev": {
+    "orchestra/testbench": "^8.0|^9.0|^10.0|^11.0",
+    "phpunit/phpunit": "^10.0|^11.0|^12.0"
+  },
   "autoload": {
     "psr-4": {
-      "kodedjackson\\Bachs\\": "src/"
+      "Kodedjackson\\Bachs\\": "src/"
     }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "Kodedjackson\\Bachs\\Tests\\": "tests/"
+    }
+  },
+  "scripts": {
+    "test": "phpunit"
   },
   "extra": {
     "laravel": {
       "providers": [
-        "kodedjackson\\Bachs\\BachsServiceProvider"
+        "Kodedjackson\\Bachs\\BachsServiceProvider"
       ],
       "aliases": {
-        "Bachs": "kodedjackson\\Bachs\\Facades\\Bachs"
+        "Bachs": "Kodedjackson\\Bachs\\Facades\\Bachs"
       }
     }
   },
