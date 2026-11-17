@@ -5,7 +5,11 @@ namespace Kodedjackson\Bachs\Http\Controllers;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\Cache;
+use Kodedjackson\Bachs\Events\CheckoutCompleted;
+use Kodedjackson\Bachs\Events\CheckoutExpired;
 use Kodedjackson\Bachs\Events\CollectionSucceeded;
+use Kodedjackson\Bachs\Events\CustomerCreated;
+use Kodedjackson\Bachs\Events\CustomerUpdated;
 use Kodedjackson\Bachs\Events\InvoiceCreated;
 use Kodedjackson\Bachs\Events\InvoicePaid;
 use Kodedjackson\Bachs\Events\InvoicePaymentFailed;
@@ -23,6 +27,10 @@ class WebhookController extends Controller
      * Webhook types mapped to their dedicated event classes.
      */
     protected const EVENTS = [
+        'checkout.completed' => CheckoutCompleted::class,
+        'checkout.expired' => CheckoutExpired::class,
+        'customer.created' => CustomerCreated::class,
+        'customer.updated' => CustomerUpdated::class,
         'collection.succeeded' => CollectionSucceeded::class,
         'customer.subscription.created' => SubscriptionCreated::class,
         'customer.subscription.updated' => SubscriptionUpdated::class,

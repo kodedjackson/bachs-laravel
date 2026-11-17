@@ -2,7 +2,7 @@
 
 A fluent, native Laravel integration for the [Bachs.io](https://bachs.io) payment API.
 
-This package provides a clean Facade for interacting with the Bachs API — Checkout Sessions, Products, and Subscriptions — and automatically handles secure webhook signature verification out of the box.
+This package provides a clean Facade for interacting with the Bachs API — Checkout Sessions, Products, Customers, the Customer Portal, and Subscriptions — and automatically handles secure webhook signature verification out of the box.
 
 ## Installation
 
@@ -102,6 +102,96 @@ $product = Bachs::createProduct([
 
 Add a `billing_cycle` and the product becomes recurring — checking out for it starts a **subscription** (see below). Leave it off for a one-time product.
 
+### 3. Managing products
+
+```php
+$product = Bachs::getProduct('prod_abc123');
+
+// Send only the fields you want to change
+Bachs::updateProduct('prod_abc123', ['description' => 'Now with priority support.']);
+
+// One page, or every product (archived products are excluded unless you ask)
+$page = Bachs::listProducts(['limit' => 20]);
+$all = Bachs::allProducts(['include_archived' => true]);
+
+// Stop selling a product in new checkouts (existing subscriptions keep billing)
+Bachs::archiveProduct('prod_abc123');
+Bachs::unarchiveProduct('prod_abc123');
+```
+
+### 4. Retrieving a checkout session
+
+Look a checkout up by its id, for example to show its status on your success page. Fulfil orders from the [webhooks](#handling-webhooks), not from this call.
+
+```php
+$checkout = Bachs::getCheckoutSession('chk_1a2b3c4d5e6f');
+```
+
+## Customers
+
+A customer groups a buyer's payments, subscriptions and saved payment methods under one record. Bachs creates one automatically the first time someone pays (matched by email). Creating them yourself lets you attach your own ids, pre-fill checkout, and reconcile against your system.
+
+```php
+// Create. Only 'email' is required.
+$customer = Bachs::withIdempotencyKey("customer-user-{$user->id}")->createCustomer([
+    'email' => $user->email,
+    'name' => $user->name,
+    'metadata' => ['user_id' => (string) $user->id],
+]);
+
+$user->update(['bachs_customer_id' => $customer['customer_id']]);
+
+// Retrieve, update
+$customer = Bachs::getCustomer('cust_1a2b3c4d5e6f');
+Bachs::updateCustomer('cust_1a2b3c4d5e6f', ['name' => 'Jane A. Doe']);
+
+// Search one page, walk all of them, or find one by exact email
+$page = Bachs::listCustomers(['search' => 'jane@example.com']);
+$all = Bachs::allCustomers();
+$customer = Bachs::findCustomerByEmail('jane@example.com'); // array or null
+```
+
+`updateCustomer()` only changes the fields you send, with one exception: `billing_address` is replaced as a whole. Any part of the address you leave out becomes `null`, and sending `null` clears it.
+
+Pass the customer to a checkout so the payment is tied to that record:
+
+```php
+Bachs::createCheckoutSession([
+    'product_cart' => [['product_id' => 'prod_abc123', 'quantity' => 1]],
+    'customer' => ['customer_id' => $user->bachs_customer_id],
+]);
+```
+
+### Customer portal
+
+The customer portal is a page hosted by Bachs where customers manage their own subscriptions, invoices, cards and contact details. Create a fresh session every time a customer asks for it, and redirect them straight to it:
+
+```php
+use Illuminate\Http\Request;
+use Kodedjackson\Bachs\Facades\Bachs;
+
+Route::get('/billing', function (Request $request) {
+    return redirect()->away(Bachs::customerPortalUrl($request->user()->bachs_customer_id));
+})->middleware('auth');
+```
+
+Portal URLs are short-lived and work as a login, so never log, store or email them. `createCustomerPortalSession()` returns the full `['id' => 'psn_...', 'url' => ...]` response if you want the session id for your own logs.
+
+## Pagination
+
+List endpoints return one page at a time (`items` and `pagination`). There are two ways to read them:
+
+- `listCustomers()`, `listProducts()` and `listSubscriptions()` return a single page. Pass `limit` (up to 100) and the `cursor` from the previous page's `pagination.next_cursor`.
+- `allCustomers()`, `allProducts()` and `allSubscriptions()` return a lazy collection of every matching item. It requests pages of 100, and only fetches the next page when you reach it, so `->first()` or `->take(10)` never fetches more than it needs.
+
+```php
+Bachs::allCustomers()
+    ->filter(fn ($customer) => ($customer['metadata']['plan'] ?? null) === 'pro')
+    ->each(fn ($customer) => /* ... */ null);
+```
+
+For any other list endpoint, use `Bachs::paginate('/path', $query)`.
+
 ## Subscriptions
 
 A subscription is a customer's ongoing, recurring relationship with a product. There's no "create subscription" call — a subscription is created automatically the moment a customer completes a checkout for a product that has a `billing_cycle`. From there, Bachs renews it automatically: at the end of each period it opens an invoice and charges the customer's saved card off-session.
@@ -142,12 +232,19 @@ If `prod_abc123` has a `billing_cycle`, completing that checkout creates the sub
 ### Retrieving subscriptions
 
 ```php
-// List (filter with 'customer_id', 'status', 'limit', 'offset')
-$subscriptions = Bachs::listSubscriptions(['status' => 'active']);
+// One page (filter with 'customer_id', 'status', 'limit', 'cursor')
+$page = Bachs::listSubscriptions(['status' => 'active']);
+
+// Every matching subscription, fetched page by page as you iterate
+foreach (Bachs::allSubscriptions(['status' => 'past_due']) as $subscription) {
+    // ...
+}
 
 // Get a single subscription
 $subscription = Bachs::getSubscription('sub_1a2b3c4d5e6f');
 ```
+
+See [Pagination](#pagination) for how the `all*()` methods work.
 
 ### Managing subscriptions
 
@@ -163,11 +260,23 @@ Bachs::updateSubscriptionPaymentMethod('sub_1a2b3c4d5e6f', 'pm_9f8e7d6c5b');
 // Merge metadata (send a key with an empty string to remove it)
 Bachs::updateSubscriptionMetadata('sub_1a2b3c4d5e6f', ['plan_tier' => 'pro']);
 
+// Set the seat count on a per-seat plan (the new total, not the number to add)
+Bachs::updateSubscriptionSeats('sub_1a2b3c4d5e6f', 5, 'invoice_now');
+
 // Or drop down to the raw call for anything else
 Bachs::updateSubscription('sub_1a2b3c4d5e6f', ['product_id' => 'prod_premium']);
 ```
 
-The target product must bill at the same interval as the subscription and have a price in its currency, or the request fails.
+The target product must have a price in the subscription's currency, or the request fails. Moving to a product with a different billing cycle (for example monthly to annual) isn't applied right away: Bachs stages it in the subscription's `pending_update` and applies it at the next renewal.
+
+### Seats
+
+For per-seat pricing, the plan's price is the price of one seat. `updateSubscriptionSeats()` sets the new **total**: to go from 3 seats to 5, pass `5`.
+
+- **Adding seats** charges the difference for the rest of the current period, according to `proration_behavior`: `invoice_now` (default) charges now, `next_cycle` adds it to the next renewal, `none` charges nothing.
+- **Removing seats** always becomes prorated credit, whatever `proration_behavior` you pass.
+
+A subscription with more than one priced item needs the item to change, passed as the fourth argument: `updateSubscriptionSeats($id, 5, 'invoice_now', 'si_...')`. The subscription must be `active`, `trialing` or `past_due`, and `$seats` must be at least 1.
 
 ### Canceling subscriptions
 
@@ -316,6 +425,10 @@ Each webhook type is dispatched as its own Laravel event, carrying the payload's
 
 | Webhook type | Event class | Property |
 |---|---|---|
+| `checkout.completed` | `Kodedjackson\Bachs\Events\CheckoutCompleted` | `$checkout` |
+| `checkout.expired` | `Kodedjackson\Bachs\Events\CheckoutExpired` | `$checkout` |
+| `customer.created` | `Kodedjackson\Bachs\Events\CustomerCreated` | `$customer` |
+| `customer.updated` | `Kodedjackson\Bachs\Events\CustomerUpdated` | `$customer` |
 | `collection.succeeded` | `Kodedjackson\Bachs\Events\CollectionSucceeded` | `$paymentData` |
 | `customer.subscription.created` | `Kodedjackson\Bachs\Events\SubscriptionCreated` | `$subscription` |
 | `customer.subscription.updated` | `Kodedjackson\Bachs\Events\SubscriptionUpdated` | `$subscription` |
@@ -369,7 +482,7 @@ Treat these webhooks — not the checkout redirect — as the source of truth fo
 
 ### Every other event type
 
-Every verified delivery, including the types above, also fires `Kodedjackson\Bachs\Events\WebhookReceived`. Use it for event types the package doesn't have a dedicated class for yet (refunds, disputes, payouts, `checkout.completed`, and so on):
+Every verified delivery, including the types above, also fires `Kodedjackson\Bachs\Events\WebhookReceived`. Use it for event types the package doesn't have a dedicated class for yet (refunds, disputes, payouts, and so on):
 
 ```php
 use Kodedjackson\Bachs\Events\WebhookReceived;

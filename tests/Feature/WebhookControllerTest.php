@@ -64,6 +64,10 @@ class WebhookControllerTest extends TestCase
     public static function subscriptionAndInvoiceEvents(): array
     {
         return [
+            'checkout completed' => ['checkout.completed', \Kodedjackson\Bachs\Events\CheckoutCompleted::class],
+            'checkout expired' => ['checkout.expired', \Kodedjackson\Bachs\Events\CheckoutExpired::class],
+            'customer created' => ['customer.created', \Kodedjackson\Bachs\Events\CustomerCreated::class],
+            'customer updated' => ['customer.updated', \Kodedjackson\Bachs\Events\CustomerUpdated::class],
             'subscription created' => ['customer.subscription.created', SubscriptionCreated::class],
             'subscription updated' => ['customer.subscription.updated', SubscriptionUpdated::class],
             'subscription deleted/canceled' => ['customer.subscription.deleted', SubscriptionCanceled::class],

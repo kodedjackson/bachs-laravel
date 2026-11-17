@@ -5,6 +5,7 @@ namespace Kodedjackson\Bachs;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\LazyCollection;
 use Illuminate\Support\Sleep;
 use Kodedjackson\Bachs\Exceptions\ApiException;
 use Kodedjackson\Bachs\Exceptions\NetworkException;
@@ -84,6 +85,21 @@ class BachsClient
     }
 
     /**
+     * Retrieve a checkout session, e.g. to show its status on your success
+     * page. Fulfil orders from webhooks, not from this call.
+     */
+    public function getCheckoutSession(string $checkoutId): array
+    {
+        return $this->request('GET', "/checkout-sessions/{$checkoutId}");
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Products
+    |--------------------------------------------------------------------------
+    */
+
+    /**
      * Create a new product with pricing.
      */
     public function createProduct(array $payload): array
@@ -97,12 +113,155 @@ class BachsClient
     }
 
     /**
-     * List subscriptions, newest first. Filter with $query (e.g. 'customer_id',
-     * 'status', 'limit', 'cursor').
+     * Retrieve a product.
+     */
+    public function getProduct(string $productId): array
+    {
+        return $this->request('GET', "/products/{$productId}");
+    }
+
+    /**
+     * Update a product. Send only the fields you want to change.
+     */
+    public function updateProduct(string $productId, array $payload): array
+    {
+        return $this->request('PATCH', "/products/{$productId}", $payload);
+    }
+
+    /**
+     * List one page of products. Query: 'limit', 'cursor', 'include_archived'.
+     */
+    public function listProducts(array $query = []): array
+    {
+        return $this->request('GET', '/products', $this->normalizeQuery($query));
+    }
+
+    /**
+     * Lazily iterate every product, fetching pages as needed.
+     */
+    public function allProducts(array $query = []): LazyCollection
+    {
+        return $this->paginate('/products', $query);
+    }
+
+    /**
+     * Archive a product: it can no longer be sold in new checkouts. Existing
+     * subscriptions keep billing.
+     */
+    public function archiveProduct(string $productId): array
+    {
+        return $this->request('POST', "/products/{$productId}/archive");
+    }
+
+    /**
+     * Make an archived product sellable again.
+     */
+    public function unarchiveProduct(string $productId): array
+    {
+        return $this->request('POST', "/products/{$productId}/unarchive");
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Customers
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * Create a customer. Requires 'email'; optional 'name', 'phone_number',
+     * 'metadata', 'billing_address'.
+     */
+    public function createCustomer(array $payload): array
+    {
+        return $this->request('POST', '/customers', $payload);
+    }
+
+    /**
+     * Retrieve a customer.
+     */
+    public function getCustomer(string $customerId): array
+    {
+        return $this->request('GET', "/customers/{$customerId}");
+    }
+
+    /**
+     * Update a customer. Only the fields you send change, except
+     * 'billing_address': sending an object replaces the whole address.
+     */
+    public function updateCustomer(string $customerId, array $payload): array
+    {
+        return $this->request('PATCH', "/customers/{$customerId}", $payload);
+    }
+
+    /**
+     * List one page of customers. Query: 'limit', 'cursor', 'offset',
+     * 'search' (matches email or name).
+     */
+    public function listCustomers(array $query = []): array
+    {
+        return $this->request('GET', '/customers', $this->normalizeQuery($query));
+    }
+
+    /**
+     * Lazily iterate every customer, fetching pages as needed.
+     */
+    public function allCustomers(array $query = []): LazyCollection
+    {
+        return $this->paginate('/customers', $query);
+    }
+
+    /**
+     * Find a customer by exact email address, or null when none exists.
+     */
+    public function findCustomerByEmail(string $email): ?array
+    {
+        foreach ($this->allCustomers(['search' => $email]) as $customer) {
+            if (strcasecmp((string) ($customer['email'] ?? ''), $email) === 0) {
+                return $customer;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Create a short-lived customer portal session. Returns ['id', 'url'].
+     * The URL is a credential: redirect to it, never log or store it.
+     */
+    public function createCustomerPortalSession(string $customerId): array
+    {
+        return $this->request('POST', "/customers/{$customerId}/portal-sessions");
+    }
+
+    /**
+     * Get a fresh customer portal URL, ready to redirect to.
+     */
+    public function customerPortalUrl(string $customerId): string
+    {
+        return (string) $this->createCustomerPortalSession($customerId)['url'];
+    }
+
+    /*
+    |--------------------------------------------------------------------------
+    | Subscriptions
+    |--------------------------------------------------------------------------
+    */
+
+    /**
+     * List one page of subscriptions, newest first. Filter with $query
+     * (e.g. 'customer_id', 'status', 'limit', 'cursor').
      */
     public function listSubscriptions(array $query = []): array
     {
-        return $this->request('GET', '/subscriptions', $query);
+        return $this->request('GET', '/subscriptions', $this->normalizeQuery($query));
+    }
+
+    /**
+     * Lazily iterate every subscription matching $query, fetching pages as needed.
+     */
+    public function allSubscriptions(array $query = []): LazyCollection
+    {
+        return $this->paginate('/subscriptions', $query);
     }
 
     /**
@@ -145,6 +304,29 @@ class BachsClient
             'product_id' => $productId,
             'proration_behavior' => $prorationBehavior,
         ]);
+    }
+
+    /**
+     * Set the total seat count on a per-seat subscription. $seats is the new
+     * total, not the number to add. Removing seats always becomes credit,
+     * whatever $prorationBehavior says. Subscriptions with more than one
+     * priced item need $subscriptionItemId.
+     */
+    public function updateSubscriptionSeats(
+        string $subscriptionId,
+        int $seats,
+        string $prorationBehavior = 'invoice_now',
+        ?string $subscriptionItemId = null,
+    ): array {
+        if ($seats < 1) {
+            throw new \InvalidArgumentException('A subscription needs at least 1 seat.');
+        }
+
+        return $this->updateSubscription($subscriptionId, array_filter([
+            'seats' => $seats,
+            'proration_behavior' => $prorationBehavior,
+            'subscription_item_id' => $subscriptionItemId,
+        ], fn ($value) => $value !== null));
     }
 
     /**
@@ -238,9 +420,9 @@ class BachsClient
             $isLastAttempt = $attempt >= $attempts;
 
             try {
-                $response = $this->pendingRequest($method)->send($method, $url, $method === 'GET'
-                    ? ['query' => $data]
-                    : ['json' => $data]);
+                // Like Laravel's own helpers, send no body at all for an empty payload.
+                $options = $data === [] ? [] : [$method === 'GET' ? 'query' : 'json' => $data];
+                $response = $this->pendingRequest($method)->send($method, $url, $options);
             } catch (ConnectionException $e) {
                 if (! $isLastAttempt) {
                     $this->backoff($attempt);
@@ -265,6 +447,39 @@ class BachsClient
 
             throw ApiException::fromResponse($response, $isWrite);
         }
+    }
+
+    /**
+     * Walk a cursor-paginated list endpoint lazily, yielding each item.
+     * The next page is only fetched once the current one is consumed.
+     */
+    public function paginate(string $path, array $query = []): LazyCollection
+    {
+        return LazyCollection::make(function () use ($path, $query) {
+            $query = $this->normalizeQuery($query);
+            unset($query['offset']);
+            $query['limit'] ??= 100;
+
+            do {
+                $page = $this->request('GET', $path, $query);
+
+                foreach ($page['items'] ?? [] as $item) {
+                    yield $item;
+                }
+
+                $cursor = $page['pagination']['next_cursor'] ?? null;
+                $hasMore = ($page['pagination']['has_more'] ?? false) && $cursor;
+                $query['cursor'] = $cursor;
+            } while ($hasMore);
+        });
+    }
+
+    /**
+     * Send booleans as "true"/"false"; PHP would otherwise send 1/"".
+     */
+    protected function normalizeQuery(array $query): array
+    {
+        return array_map(fn ($value) => is_bool($value) ? ($value ? 'true' : 'false') : $value, $query);
     }
 
     protected function pendingRequest(string $method): PendingRequest
