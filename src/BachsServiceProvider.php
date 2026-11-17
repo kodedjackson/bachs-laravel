@@ -15,8 +15,10 @@ class BachsServiceProvider extends ServiceProvider
         // Bind singleton into the container
         $this->app->singleton('bachs', function ($app) {
             return new BachsClient(
-                config('bachs.secret_key'),
-                config('bachs.base_url')
+                (string) config('bachs.secret_key'),
+                (string) config('bachs.base_url'),
+                (int) config('bachs.timeout', 30),
+                (int) config('bachs.max_retries', 2),
             );
         });
     }

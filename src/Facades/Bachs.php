@@ -18,6 +18,10 @@ use Illuminate\Support\Facades\Facade;
  * @method static array updateSubscriptionMetadata(string $subscriptionId, array $metadata)
  * @method static array cancelSubscriptionAtPeriodEnd(string $subscriptionId, ?string $reason = null)
  * @method static array cancelSubscriptionImmediately(string $subscriptionId, ?string $reason = null)
+ * @method static \Kodedjackson\Bachs\BachsClient withIdempotencyKey(string $key)
+ * @method static \Kodedjackson\Bachs\BachsClient withTimeout(int $seconds)
+ * @method static \Kodedjackson\Bachs\BachsClient withMaxRetries(int $retries)
+ * @method static array request(string $method, string $path, array $data = [])
  *
  * @see \Kodedjackson\Bachs\BachsClient
  */

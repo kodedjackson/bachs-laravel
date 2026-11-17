@@ -31,11 +31,27 @@ BACHS_WEBHOOK_SECRET=whsec_...
 BACHS_BASE_URL=https://sandbox-api.bachs.io/v1
 BACHS_CURRENCY=USD
 BACHS_WEBHOOK_TOLERANCE=300
+
+# Optional
+BACHS_SUCCESS_URL=https://yourdomain.com/thanks
+BACHS_CANCEL_URL=https://yourdomain.com/cart
+BACHS_TIMEOUT=30
+BACHS_MAX_RETRIES=2
+BACHS_WEBHOOK_DEDUPE=true
+BACHS_WEBHOOK_DEDUPE_TTL=86400
 ```
 
 *(Note: When moving to production, change your Base URL to `https://api.bachs.io/v1` and use your live keys).*
 
-`BACHS_WEBHOOK_TOLERANCE` is the number of seconds a webhook delivery's timestamp is allowed to drift before it's rejected as stale (default `300`).
+| Variable | Default | Meaning |
+|---|---|---|
+| `BACHS_WEBHOOK_TOLERANCE` | `300` | Seconds a webhook delivery's timestamp may drift before it's rejected as stale. |
+| `BACHS_SUCCESS_URL` / `BACHS_CANCEL_URL` | none | Used by `createCheckoutSession()` when the payload doesn't set `success_url` / `cancel_url`. |
+| `BACHS_TIMEOUT` | `30` | Seconds allowed per API request. |
+| `BACHS_MAX_RETRIES` | `2` | Extra attempts for reads (GET) after a network error or a 429/500/502/503/504. Writes are never retried automatically. |
+| `BACHS_WEBHOOK_DEDUPE` | `true` | Skip webhook events whose `id` was already handled. |
+| `BACHS_WEBHOOK_DEDUPE_TTL` | `86400` | Seconds a handled event id is remembered. |
+| `BACHS_WEBHOOK_DEDUPE_STORE` | default store | Cache store used for deduplication. |
 
 ## Usage
 
@@ -219,6 +235,58 @@ If a renewal charge fails, Bachs doesn't cancel the subscription immediately. It
 
 You don't need to poll for this — listen for the webhook events below and react to status changes as they happen.
 
+## Errors, retries & idempotency
+
+### Errors
+
+Any non-2xx response throws an exception instead of returning the error body. Every exception extends `Kodedjackson\Bachs\Exceptions\BachsException`:
+
+| Exception | When | Useful properties |
+|---|---|---|
+| `ApiException` | Bachs returned a 4xx/5xx | `statusCode`, `errorCode`, `fieldErrors`, `docUrl`, `details`, `requestId`, `retryAfter`, `body`, `outcomeUnknown` |
+| `NetworkException` | No response (DNS, connection, TLS) | `outcomeUnknown` |
+| `TimeoutException` | The request ran past `BACHS_TIMEOUT` (extends `NetworkException`) | `outcomeUnknown` |
+
+Branch on `errorCode` (stable, e.g. `VALIDATION_ERROR`, `NOT_FOUND`), not on the message:
+
+```php
+use Kodedjackson\Bachs\Exceptions\ApiException;
+
+try {
+    $subscription = Bachs::getSubscription($id);
+} catch (ApiException $e) {
+    if ($e->errorCode === 'NOT_FOUND') {
+        abort(404);
+    }
+
+    throw $e;
+}
+```
+
+Quote `$e->requestId` when you contact Bachs support.
+
+### Retries
+
+Reads (GET) are retried up to `BACHS_MAX_RETRIES` times after a network error or a 429/500/502/503/504, waiting 0.5s, then 1s, and so on, or as long as the `Retry-After` header asks (capped at 60s). 4xx errors are never retried.
+
+Writes (POST, PATCH, DELETE) are sent **once**. If a write fails with a 5xx or never gets a response, `outcomeUnknown` is `true`: the write may still have happened. Look it up first (for example, retrieve the checkout session), and if you do repeat it, use the **same** idempotency key.
+
+```php
+Bachs::withTimeout(10)->getSubscription($id);    // per-call timeout
+Bachs::withMaxRetries(0)->listSubscriptions();   // per-call retry budget
+```
+
+### Idempotency keys
+
+Send an `Idempotency-Key` on POST and PATCH requests so a retried write isn't applied twice. Bachs caches the successful response for 24 hours and replays it for a repeat of the same request. Use one key per business operation and store it with that operation:
+
+```php
+$session = Bachs::withIdempotencyKey("checkout-order-{$order->id}")
+    ->createCheckoutSession([...]);
+```
+
+`withIdempotencyKey()`, `withTimeout()` and `withMaxRetries()` return a copy of the client, so they never affect other calls. Reusing a key with a different body returns a `409` `IDEMPOTENCY_CONFLICT`.
+
 ## Handling Webhooks
 
 Bachs recommends never relying on the browser redirect to fulfill an order or grant/revoke access. Instead, listen for webhooks.
@@ -234,7 +302,13 @@ Subscribe to the events you care about (see the table below), and paste the endp
 
 ### Step 2: Verification
 
-Every delivery is signed with two headers, `X-Bachs-Timestamp` and `X-Bachs-Signature`. The package reconstructs `"{timestamp}.{raw_body}"`, computes the HMAC-SHA256 digest with your webhook secret, and compares it to `X-Bachs-Signature` — rejecting the request if it doesn't match, or if the timestamp is older than `BACHS_WEBHOOK_TOLERANCE` seconds. You don't need to do anything for this beyond setting `BACHS_WEBHOOK_SECRET`.
+Every delivery is signed with HMAC-SHA256 over `"{timestamp}.{raw_body}"` using your webhook secret. The package checks `X-Bachs-Signature-V2` (`t={timestamp},v1={signature}`) when present, and falls back to the older `X-Bachs-Timestamp` + `X-Bachs-Signature` pair. It rejects the request if no signature matches or the timestamp is more than `BACHS_WEBHOOK_TOLERANCE` seconds off. You don't need to do anything beyond setting `BACHS_WEBHOOK_SECRET`.
+
+**Rotating the secret:** after you rotate in the dashboard, Bachs signs every delivery with both the old and the new secret for 24 hours, and the V2 header carries both signatures. The package accepts a match on either one, so you can deploy the new `BACHS_WEBHOOK_SECRET` at any point in that window without dropping deliveries.
+
+**Responses:** the endpoint answers `400`/`401` for a delivery it refuses (bad signature, stale timestamp, invalid JSON), and Bachs doesn't retry those. If one of your listeners throws, the exception is reported and the endpoint answers `500`, so Bachs retries the delivery (up to 5 tries over about 80 minutes). Bachs counts any response slower than 10 seconds as a failure, so queue slow work in your listeners.
+
+**Duplicates:** Bachs delivers at least once. An event whose `id` was already handled successfully is acknowledged with `200` without firing your listeners again. Handled ids are kept in the cache for `BACHS_WEBHOOK_DEDUPE_TTL` seconds. A delivery whose listener failed isn't recorded, so its retry is processed normally.
 
 ### Step 3: Listen for events
 
@@ -293,9 +367,45 @@ Event::listen(function (SubscriptionCanceled $event) {
 
 Treat these webhooks — not the checkout redirect — as the source of truth for granting and revoking access.
 
+### Every other event type
+
+Every verified delivery, including the types above, also fires `Kodedjackson\Bachs\Events\WebhookReceived`. Use it for event types the package doesn't have a dedicated class for yet (refunds, disputes, payouts, `checkout.completed`, and so on):
+
+```php
+use Kodedjackson\Bachs\Events\WebhookReceived;
+
+Event::listen(function (WebhookReceived $event) {
+    // $event->type    e.g. "refund.paid"
+    // $event->data    the payload's "data" object
+    // $event->payload the full payload (id, type, created_at, data)
+    // $event->id      the event id (evt_...)
+
+    if ($event->type === 'refund.paid') {
+        // ...
+    }
+});
+```
+
+### Testing your own listeners
+
+`WebhookSignature::headers()` builds correctly signed headers, so feature tests can post real deliveries to your app:
+
+```php
+use Kodedjackson\Bachs\Webhooks\WebhookSignature;
+
+$body = json_encode(['id' => 'evt_test', 'type' => 'invoice.paid', 'data' => [/* ... */]]);
+
+$this->call('POST', '/bachs/webhook', [], [], [], [
+    'CONTENT_TYPE' => 'application/json',
+    'HTTP_X_BACHS_SIGNATURE_V2' => WebhookSignature::headers($body, config('bachs.webhook_secret'))['X-Bachs-Signature-V2'],
+], $body)->assertOk();
+```
+
+To receive real sandbox events on your machine, use the Bachs CLI: `bachs listen --forward-to localhost:8000/bachs/webhook`.
+
 ## Testing
 
-The package ships its own PHPUnit test suite (built on [Orchestra Testbench](https://packagist.org/packages/orchestra/testbench)), covering the client's HTTP calls (via `Http::fake()`), webhook signature verification, event dispatch for every webhook type, and the service provider's bindings/routes.
+The package ships its own PHPUnit test suite (built on [Orchestra Testbench](https://packagist.org/packages/orchestra/testbench)), covering the client's HTTP calls (via `Http::fake()`), error handling, retries and idempotency keys, webhook signature verification (V1 and V2, including secret rotation), deduplication, event dispatch for every webhook type, and the service provider's bindings/routes.
 
 ```bash
 composer install

@@ -4,6 +4,7 @@ namespace Kodedjackson\Bachs\Http\Controllers;
 
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
+use Illuminate\Support\Facades\Cache;
 use Kodedjackson\Bachs\Events\CollectionSucceeded;
 use Kodedjackson\Bachs\Events\InvoiceCreated;
 use Kodedjackson\Bachs\Events\InvoicePaid;
@@ -11,57 +12,109 @@ use Kodedjackson\Bachs\Events\InvoicePaymentFailed;
 use Kodedjackson\Bachs\Events\SubscriptionCanceled;
 use Kodedjackson\Bachs\Events\SubscriptionCreated;
 use Kodedjackson\Bachs\Events\SubscriptionUpdated;
+use Kodedjackson\Bachs\Events\WebhookReceived;
+use Kodedjackson\Bachs\Exceptions\WebhookSignatureException;
+use Kodedjackson\Bachs\Webhooks\WebhookSignature;
+use Throwable;
 
 class WebhookController extends Controller
 {
     /**
+     * Webhook types mapped to their dedicated event classes.
+     */
+    protected const EVENTS = [
+        'collection.succeeded' => CollectionSucceeded::class,
+        'customer.subscription.created' => SubscriptionCreated::class,
+        'customer.subscription.updated' => SubscriptionUpdated::class,
+        'customer.subscription.deleted' => SubscriptionCanceled::class,
+        'invoice.created' => InvoiceCreated::class,
+        'invoice.paid' => InvoicePaid::class,
+        'invoice.payment_failed' => InvoicePaymentFailed::class,
+    ];
+
+    /**
      * Handle incoming webhooks from Bachs.
+     *
+     * Responses follow Bachs' retry rules: 400/401 refuse a delivery (no
+     * retry), 5xx asks Bachs to retry, 2xx acknowledges it.
      */
     public function handle(Request $request)
     {
-        $signature = $request->header('X-Bachs-Signature');
-        $timestamp = $request->header('X-Bachs-Timestamp');
-        $secret = config('bachs.webhook_secret');
+        // The raw, unparsed body must be used: re-serializing parsed JSON can
+        // alter whitespace/byte order and break verification.
+        $rawBody = $request->getContent();
 
-        if (! $signature || ! $timestamp || ! $secret) {
-            return response()->json(['error' => 'Missing signature, timestamp, or secret'], 400);
+        try {
+            WebhookSignature::verify(
+                $rawBody,
+                [
+                    'x-bachs-signature-v2' => $request->header('X-Bachs-Signature-V2'),
+                    'x-bachs-signature' => $request->header('X-Bachs-Signature'),
+                    'x-bachs-timestamp' => $request->header('X-Bachs-Timestamp'),
+                ],
+                (string) config('bachs.webhook_secret'),
+                (int) config('bachs.webhook_tolerance', 300),
+            );
+        } catch (WebhookSignatureException $e) {
+            $status = $e->reason === WebhookSignatureException::INVALID ? 401 : 400;
+
+            return response()->json(['error' => $e->getMessage()], $status);
         }
 
-        // Reject stale deliveries (protects against replay attacks)
-        $tolerance = (int) config('bachs.webhook_tolerance', 300);
+        $payload = json_decode($rawBody, true);
 
-        if (abs(time() - (int) $timestamp) > $tolerance) {
-            return response()->json(['error' => 'Timestamp outside tolerance'], 400);
+        if (! is_array($payload)) {
+            return response()->json(['error' => 'Invalid JSON payload'], 400);
         }
 
-        // Verify the signature using "{timestamp}.{raw_body}", per Bachs' spec.
-        // The raw, unparsed request body must be used — reading $request->all()
-        // first and re-serializing it can alter whitespace/byte order and break
-        // verification.
-        $signedPayload = $timestamp . '.' . $request->getContent();
-        $computedSignature = hash_hmac('sha256', $signedPayload, $secret);
+        $type = (string) ($payload['type'] ?? '');
+        $data = is_array($payload['data'] ?? null) ? $payload['data'] : [];
+        $eventId = isset($payload['id']) && is_string($payload['id']) ? $payload['id'] : null;
 
-        if (! hash_equals($computedSignature, $signature)) {
-            return response()->json(['error' => 'Invalid signature'], 401);
+        if ($eventId !== null && $this->alreadyProcessed($eventId)) {
+            return response()->json(['status' => 'Webhook already processed'], 200);
         }
 
-        $payload = $request->all();
-        $type = $payload['type'] ?? '';
-        $data = $payload['data'] ?? [];
+        try {
+            event(new WebhookReceived($type, $data, $payload, $eventId));
 
-        // Dispatch a native Laravel event for each webhook type we recognize.
-        match ($type) {
-            'collection.succeeded' => event(new CollectionSucceeded($data)),
-            'customer.subscription.created' => event(new SubscriptionCreated($data)),
-            'customer.subscription.updated' => event(new SubscriptionUpdated($data)),
-            'customer.subscription.deleted' => event(new SubscriptionCanceled($data)),
-            'invoice.created' => event(new InvoiceCreated($data)),
-            'invoice.paid' => event(new InvoicePaid($data)),
-            'invoice.payment_failed' => event(new InvoicePaymentFailed($data)),
-            default => null,
-        };
+            if ($eventClass = self::EVENTS[$type] ?? null) {
+                event(new $eventClass($data));
+            }
+        } catch (Throwable $e) {
+            // A listener failed: report it and answer 5xx so Bachs retries.
+            report($e);
 
-        // Always return 200 OK to acknowledge receipt
+            return response()->json(['error' => 'Webhook handler failed'], 500);
+        }
+
+        if ($eventId !== null) {
+            $this->markProcessed($eventId);
+        }
+
         return response()->json(['status' => 'Webhook received successfully'], 200);
+    }
+
+    protected function alreadyProcessed(string $eventId): bool
+    {
+        return config('bachs.webhook_dedupe', true)
+            && $this->cache()->has($this->cacheKey($eventId));
+    }
+
+    protected function markProcessed(string $eventId): void
+    {
+        if (config('bachs.webhook_dedupe', true)) {
+            $this->cache()->put($this->cacheKey($eventId), true, (int) config('bachs.webhook_dedupe_ttl', 86400));
+        }
+    }
+
+    protected function cache()
+    {
+        return Cache::store(config('bachs.webhook_dedupe_store'));
+    }
+
+    protected function cacheKey(string $eventId): string
+    {
+        return "bachs:webhook:{$eventId}";
     }
 }
