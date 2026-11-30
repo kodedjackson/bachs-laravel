@@ -4,6 +4,13 @@ A fluent, native Laravel integration for the [Bachs.io](https://bachs.io) paymen
 
 This package provides a clean Facade for interacting with the Bachs API — Checkout Sessions, Products, Customers, the Customer Portal, and Subscriptions — and automatically handles secure webhook signature verification out of the box.
 
+## Requirements
+
+- PHP 8.2 or higher
+- Laravel 10, 11, 12 or 13
+
+Upgrading from v1? Read [Upgrading from v1 to v2](#upgrading-from-v1-to-v2) first.
+
 ## Installation
 
 You can install the package via composer:
@@ -41,10 +48,12 @@ BACHS_WEBHOOK_DEDUPE=true
 BACHS_WEBHOOK_DEDUPE_TTL=86400
 ```
 
-*(Note: When moving to production, change your Base URL to `https://api.bachs.io/v1` and use your live keys).*
+> **Important:** If `BACHS_BASE_URL` isn't set, the package uses the **live** API (`https://api.bachs.io/v1`). Set it to the sandbox URL above in every non-production environment. When moving to production, change it to the live URL and use your live keys.
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `BACHS_BASE_URL` | `https://api.bachs.io/v1` (live) | API host that requests are sent to. |
+| `BACHS_CURRENCY` | `USD` | Used by `createProduct()` when the `price` doesn't set a `currency`. |
 | `BACHS_WEBHOOK_TOLERANCE` | `300` | Seconds a webhook delivery's timestamp may drift before it's rejected as stale. |
 | `BACHS_SUCCESS_URL` / `BACHS_CANCEL_URL` | none | Used by `createCheckoutSession()` when the payload doesn't set `success_url` / `cancel_url`. |
 | `BACHS_TIMEOUT` | `30` | Seconds allowed per API request. |
@@ -248,7 +257,7 @@ See [Pagination](#pagination) for how the `all*()` methods work.
 
 ### Managing subscriptions
 
-Every change to a subscription carries exactly one intent — change the plan, move the trial, swap the payment method, or update metadata. The Bachs API rejects a request that combines them, so the client exposes one focused method per intent, all built on `updateSubscription()`:
+Every change to a subscription carries exactly one intent — change the plan, change the seat count, move the trial, swap the payment method, or update metadata. The Bachs API rejects a request that combines them, so the client exposes one focused method per intent, all built on `updateSubscription()`:
 
 ```php
 // Change the plan. proration_behavior: 'invoice_now' (default), 'next_cycle', or 'none'.
@@ -276,7 +285,7 @@ For per-seat pricing, the plan's price is the price of one seat. `updateSubscrip
 - **Adding seats** charges the difference for the rest of the current period, according to `proration_behavior`: `invoice_now` (default) charges now, `next_cycle` adds it to the next renewal, `none` charges nothing.
 - **Removing seats** always becomes prorated credit, whatever `proration_behavior` you pass.
 
-A subscription with more than one priced item needs the item to change, passed as the fourth argument: `updateSubscriptionSeats($id, 5, 'invoice_now', 'si_...')`. The subscription must be `active`, `trialing` or `past_due`, and `$seats` must be at least 1.
+A subscription with more than one priced item needs the item to change, passed as the fourth argument: `updateSubscriptionSeats($id, 5, 'invoice_now', 'si_...')`. The subscription must be `active`, `trialing` or `past_due`, and `$seats` must be at least 1. A lower value throws PHP's `InvalidArgumentException` without sending a request.
 
 ### Canceling subscriptions
 
@@ -286,7 +295,12 @@ Bachs::cancelSubscriptionAtPeriodEnd('sub_1a2b3c4d5e6f', 'Customer requested');
 
 // Cancel right now
 Bachs::cancelSubscriptionImmediately('sub_1a2b3c4d5e6f');
+
+// Or send the cancellation payload yourself
+Bachs::cancelSubscription('sub_1a2b3c4d5e6f', ['cancel_at_period_end' => true]);
 ```
+
+> **Warning:** `cancelSubscription()` cancels **immediately** unless you pass `'cancel_at_period_end' => true`.
 
 `reason` is optional (max 255 characters) and stored on the subscription. `cancel_at_period_end` sets `cancel_at_period_end: true` and the subscription keeps working until `current_period_end`; canceling immediately ends access straight away. Once `canceled`, a subscription is terminal — the customer has to start a new one.
 
@@ -344,11 +358,24 @@ If a renewal charge fails, Bachs doesn't cancel the subscription immediately. It
 
 You don't need to poll for this — listen for the webhook events below and react to status changes as they happen.
 
+## Calling other endpoints
+
+For an endpoint the package doesn't have a method for, use `request()` with the HTTP method, the path (relative to `BACHS_BASE_URL`) and any data. GET data is sent as query parameters; for other methods it's sent as JSON:
+
+```php
+$response = Bachs::request('GET', '/path', ['limit' => 20]);
+
+$response = Bachs::withIdempotencyKey('operation-123')
+    ->request('POST', '/path', ['key' => 'value']);
+```
+
+It returns the decoded JSON as an array (empty if the response has no JSON array or object), and follows the same error, retry and idempotency rules described below. In GET data, pass booleans as the strings `'true'` and `'false'`; unlike the list methods, `request()` doesn't convert them for you. To walk every page of a list endpoint, use [`paginate()`](#pagination) instead.
+
 ## Errors, retries & idempotency
 
 ### Errors
 
-Any non-2xx response throws an exception instead of returning the error body. Every exception extends `Kodedjackson\Bachs\Exceptions\BachsException`:
+Any non-2xx response throws an exception instead of returning the error body (this [changed in v2](#upgrading-from-v1-to-v2)). API and network exceptions all extend `Kodedjackson\Bachs\Exceptions\BachsException`. Invalid arguments, such as a seat count below 1, throw PHP's `InvalidArgumentException` instead, so catching `BachsException` won't catch them.
 
 | Exception | When | Useful properties |
 |---|---|---|
@@ -516,6 +543,46 @@ $this->call('POST', '/bachs/webhook', [], [], [], [
 
 To receive real sandbox events on your machine, use the Bachs CLI: `bachs listen --forward-to localhost:8000/bachs/webhook`.
 
+## Upgrading from v1 to v2
+
+### API errors now throw exceptions (breaking)
+
+In v1, `createCheckoutSession()` and `createProduct()` returned the decoded error body when Bachs responded with an error. In v2, any non-2xx response throws an `ApiException`. Replace checks on the returned array with a `try`/`catch`:
+
+```php
+use Kodedjackson\Bachs\Exceptions\ApiException;
+
+// v1
+$session = Bachs::createCheckoutSession($payload);
+
+if (! isset($session['checkout_url'])) {
+    return back()->withErrors('Checkout is unavailable.');
+}
+
+// v2
+try {
+    $session = Bachs::createCheckoutSession($payload);
+} catch (ApiException $e) {
+    report($e);
+
+    return back()->withErrors('Checkout is unavailable.');
+}
+```
+
+If no response arrives, v2 throws a `NetworkException` or `TimeoutException` instead of Laravel's `ConnectionException`. Update any code that catches `ConnectionException`, and see [Errors, retries & idempotency](#errors-retries--idempotency) before repeating a failed write.
+
+### Default checkout URLs are now used
+
+v1 ignored `BACHS_SUCCESS_URL` and `BACHS_CANCEL_URL`. In v2, `createCheckoutSession()` uses them when the payload doesn't set `success_url` or `cancel_url`. If they're already in your `.env`, check that they're correct.
+
+### A webhook route is now registered
+
+v2 adds `POST /bachs/webhook`, named `bachs.webhook`. Check that your app doesn't already use that path or name. To receive webhooks, set `BACHS_WEBHOOK_SECRET` and follow [Handling Webhooks](#handling-webhooks); until you set it, the endpoint rejects every delivery.
+
+### New config options
+
+If you published `config/bachs.php` in v1, it keeps working: the package uses its defaults, including the new environment variables, for any options missing from your file. To customize the new options in that file, copy them from the package's `config/bachs.php`.
+
 ## Testing
 
 The package ships its own PHPUnit test suite (built on [Orchestra Testbench](https://packagist.org/packages/orchestra/testbench)), covering the client's HTTP calls (via `Http::fake()`), error handling, retries and idempotency keys, webhook signature verification (V1 and V2, including secret rotation), deduplication, event dispatch for every webhook type, and the service provider's bindings/routes.
@@ -527,7 +594,7 @@ composer test
 
 ## Security Vulnerabilities
 
-If you discover any security-related issues, please email directly instead of using the issue tracker.
+Please don't report security issues in the public issue tracker. Instead, email them to [jackson@celoxtech.com](mailto:jackson@celoxtech.com).
 
 ## License
 
